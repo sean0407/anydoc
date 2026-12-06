@@ -175,9 +175,10 @@ impl UniqueIds {
 }
 
 /// GFM-style heading slugs: full-Unicode lowercase, spaces become hyphens,
-/// and everything except word-forming characters (letters, numbers, marks,
-/// connector punctuation) and hyphens drops. An empty result becomes
-/// `section` so the anchor stays linkable.
+/// and everything except word-forming characters (letters, decimal-digit and
+/// letter numbers, marks, connector punctuation) and hyphens drops. Other
+/// numbers (`No`, e.g. superscripts and vulgar fractions) drop too, matching
+/// GitHub. An empty result becomes `section` so the anchor stays linkable.
 fn gfm_slug(text: &str) -> String {
     let slug: String = text
         .trim()
