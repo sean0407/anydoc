@@ -77,6 +77,8 @@ pub(super) fn parse(pkg: &mut Package, wb_part: &str) -> Result<Document, Conver
     // Internal hyperlinks are rendered only when their target anchor exists.
     // Resolve cell locations across the visible workbook before building any
     // sheet tables so links to later sheets work too.
+    let sheet_names: HashMap<String, &str> =
+        sheets.iter().map(|(name, _)| (name.to_lowercase(), name.as_str())).collect();
     let mut anchors_by_sheet: HashMap<String, HashMap<(u32, u32), Vec<String>>> = HashMap::new();
     for (source_name, part) in &sheets {
         let worksheet = pkg.optional_xml_part(part)?;
@@ -91,18 +93,14 @@ pub(super) fn parse(pkg: &mut Package, wb_part: &str) -> Result<Document, Conver
             let Some(location) = link.attr_unqualified("location") else {
                 continue;
             };
-            let Some((target_sheet, at)) = cell_location_target(source_name, location) else {
+            let Some((sheet, at, id)) = location_anchor(&sheet_names, source_name, location) else {
                 continue;
             };
-            let ids = anchors_by_sheet
-                .entry(target_sheet.to_lowercase())
-                .or_default()
-                .entry(at)
-                .or_default();
+            let ids = anchors_by_sheet.entry(sheet).or_default().entry(at).or_default();
             // Several links to one cell share a single anchor; repeating it
             // would emit duplicate HTML ids.
-            if !ids.iter().any(|id| id == location) {
-                ids.push(location.to_string());
+            if !ids.contains(&id) {
+                ids.push(id);
             }
         }
     }
@@ -120,6 +118,14 @@ pub(super) fn parse(pkg: &mut Package, wb_part: &str) -> Result<Document, Conver
         };
         let sheet_rels = read_rels(pkg, &rels_part_for(part))?;
         let mut content = read_sheet(worksheet, &shared, &styles, date1904, &sheet_rels);
+        // Links to cells use the same workbook-wide id as their anchors.
+        for (_, target) in &mut content.hyperlinks {
+            if let LinkTarget::Anchor(location) = target
+                && let Some((_, _, id)) = location_anchor(&sheet_names, name, location.as_str())
+            {
+                *location = id;
+            }
+        }
         content.checkboxes = read_vml_checkboxes(pkg, part)?;
         content.anchors = anchors_by_sheet.remove(&name.to_lowercase()).unwrap_or_default();
         let Some(table) = build_table(content, &mut slots)? else {
@@ -784,9 +790,39 @@ fn parse_ref(r: &str) -> Option<(u32, u32)> {
     Some((row - 1, col - 1))
 }
 
+/// The workbook-wide anchor for a worksheet `location`: the lowercased target
+/// sheet, the target cell, and an id built from the sheet's own name and the
+/// canonical cell reference. A bare `B2` on two sheets therefore gets two
+/// ids, and `$B$2` and `B2` share one. `None` unless the location names a
+/// cell or range on a visible sheet.
+fn location_anchor(
+    sheet_names: &HashMap<String, &str>,
+    source_sheet: &str,
+    location: &str,
+) -> Option<(String, (u32, u32), String)> {
+    let (sheet, at) = cell_location_target(source_sheet, location)?;
+    let key = sheet.to_lowercase();
+    let name = sheet_names.get(&key)?;
+    let id = format!("{name}!{}", cell_ref(at));
+    Some((key, at, id))
+}
+
+/// A zero-based (row, column) as an A1-style reference.
+fn cell_ref((row, col): (u32, u32)) -> String {
+    let mut letters = Vec::new();
+    let mut n = col + 1;
+    while n > 0 {
+        n -= 1;
+        letters.push(char::from(b'A' + (n % 26) as u8));
+        n /= 26;
+    }
+    format!("{}{}", letters.iter().rev().collect::<String>(), row + 1)
+}
+
 /// Resolve a worksheet location to a visible workbook sheet and cell. A
 /// location without a sheet name refers to the source sheet; quoted sheet
-/// names may escape apostrophes by doubling them.
+/// names may escape apostrophes by doubling them. A range resolves to its
+/// top-left cell.
 fn cell_location_target(source_sheet: &str, location: &str) -> Option<(String, (u32, u32))> {
     let (sheet, cell) = match location.rsplit_once('!') {
         Some((sheet, cell)) => {
@@ -801,7 +837,8 @@ fn cell_location_target(source_sheet: &str, location: &str) -> Option<(String, (
         None => (source_sheet.to_string(), location),
     };
     let cell = cell.replace('$', "");
-    Some((sheet, parse_ref(&cell)?))
+    let (row, col, _, _) = parse_region(&cell)?;
+    Some((sheet, (row, col)))
 }
 
 /// A merge reference (`F1:O3`, or a single cell) as an inclusive normalized
@@ -1059,6 +1096,43 @@ mod tests {
             target,
             &LinkTarget::External("https://docs.example.test/page#section-2".into())
         );
+    }
+
+    #[test]
+    fn bare_cell_locations_on_different_sheets_get_distinct_anchors() {
+        let wb = Wb {
+            sheets: vec![
+                (
+                    "Sheet1",
+                    "",
+                    r#"<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Jump1</t></is></c></row><row r="2"><c r="B2" t="inlineStr"><is><t>One</t></is></c></row></sheetData><hyperlinks><hyperlink ref="A1" location="B2"/></hyperlinks>"#,
+                ),
+                (
+                    "Sheet2",
+                    "",
+                    r#"<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Jump2</t></is></c></row><row r="2"><c r="B2" t="inlineStr"><is><t>Two</t></is></c></row></sheetData><hyperlinks><hyperlink ref="A1" location="$B$2"/></hyperlinks>"#,
+                ),
+            ],
+            ..Wb::default()
+        };
+
+        let doc = parse(&wb.build()).unwrap();
+        let markdown = crate::render::markdown::document_to_markdown(&doc);
+
+        assert!(markdown.contains("[Jump1](#sheet1-b2)"), "{markdown}");
+        assert!(markdown.contains("[Jump2](#sheet2-b2)"), "{markdown}");
+        assert_eq!(markdown.matches("<a id=\"sheet1-b2\"></a>").count(), 1, "{markdown}");
+        assert_eq!(markdown.matches("<a id=\"sheet2-b2\"></a>").count(), 1, "{markdown}");
+    }
+
+    #[test]
+    fn range_locations_anchor_to_the_top_left_cell() {
+        assert_eq!(
+            cell_location_target("S", "'My Sheet'!$C$3:D9"),
+            Some(("My Sheet".into(), (2, 2)))
+        );
+        assert_eq!(cell_ref((0, 0)), "A1");
+        assert_eq!(cell_ref((9, 26)), "AA10");
     }
 
     #[test]
