@@ -494,16 +494,6 @@ pub(super) fn build_table(
     for (at, text) in sheet.cells.drain() {
         cells.insert(at, vec![Inline::plain(text)]);
     }
-    for (at, ids) in sheet.anchors.drain() {
-        if at.0 < MAX_ROWS
-            && at.1 < MAX_COLS
-            && let Some(content) = cells.get_mut(&at)
-        {
-            let mut anchored: Vec<Inline> = ids.into_iter().map(Inline::Anchor).collect();
-            anchored.append(content);
-            *content = anchored;
-        }
-    }
     // A hyperlink applies to each populated cell its region covers; later
     // entries win. Walk whichever is smaller, the region or the populated
     // cells, so a huge range never materializes blank coordinates.
@@ -531,6 +521,19 @@ pub(super) fn build_table(
         if let Some(content) = cells.get_mut(&at) {
             *content =
                 vec![Inline::Link { content: std::mem::take(content), target: target.clone() }];
+        }
+    }
+    // Anchors go in front of a cell's content, outside any link on it, so
+    // links never nest. Anchors on empty cells wait until the extent is known.
+    let mut empty_anchors: Vec<((u32, u32), Vec<String>)> = Vec::new();
+    for (at, ids) in sheet.anchors.drain() {
+        match cells.get_mut(&at) {
+            Some(content) => {
+                let mut anchored: Vec<Inline> = ids.into_iter().map(Inline::Anchor).collect();
+                anchored.append(content);
+                *content = anchored;
+            }
+            None => empty_anchors.push((at, ids)),
         }
     }
     // A merge with no surviving row or column disappears with its content.
@@ -570,6 +573,13 @@ pub(super) fn build_table(
     sheet.merges.retain(|&(mr1, mc1, mr2, mc2)| mr1 <= r2 && mr2 >= r1 && mc1 <= c2 && mc2 >= c1);
     for &(mr1, mc1, mr2, mc2) in &sheet.merges {
         (r1, c1, r2, c2) = (r1.min(mr1), c1.min(mc1), r2.max(mr2), c2.max(mc2));
+    }
+    // An empty link target inside the grid gets an anchor-only cell; one
+    // outside it, or hidden, is dropped rather than widening the table.
+    for ((r, c), ids) in empty_anchors {
+        if (r1..=r2).contains(&r) && (c1..=c2).contains(&c) && !hidden_row(r) && !hidden_col(c) {
+            cells.insert((r, c), ids.into_iter().map(Inline::Anchor).collect());
+        }
     }
 
     let row_map: Vec<u32> = (r1..=r2).filter(|&r| !hidden_row(r)).collect();
@@ -1123,6 +1133,59 @@ mod tests {
         assert!(markdown.contains("[Jump2](#sheet2-b2)"), "{markdown}");
         assert_eq!(markdown.matches("<a id=\"sheet1-b2\"></a>").count(), 1, "{markdown}");
         assert_eq!(markdown.matches("<a id=\"sheet2-b2\"></a>").count(), 1, "{markdown}");
+    }
+
+    #[test]
+    fn links_to_empty_cells_inside_the_table_get_an_anchor() {
+        let wb = Wb {
+            sheets: vec![
+                (
+                    "Sheet1",
+                    "",
+                    r#"<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Jump</t></is></c><c r="B1" t="inlineStr"><is><t>Far</t></is></c></row></sheetData><hyperlinks><hyperlink ref="A1" location="Sheet2!B2"/><hyperlink ref="B1" location="Sheet2!Z99"/></hyperlinks>"#,
+                ),
+                (
+                    "Sheet2",
+                    "",
+                    r#"<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Corner</t></is></c></row><row r="3"><c r="C3" t="inlineStr"><is><t>End</t></is></c></row></sheetData>"#,
+                ),
+            ],
+            ..Wb::default()
+        };
+
+        let doc = parse(&wb.build()).unwrap();
+        let markdown = crate::render::markdown::document_to_markdown(&doc);
+
+        assert!(markdown.contains("[Jump](#sheet2-b2)"), "{markdown}");
+        assert_eq!(markdown.matches("<a id=\"sheet2-b2\"></a>").count(), 1, "{markdown}");
+        // Z99 lies outside Sheet2's populated range: no anchor, no wider table.
+        assert!(!markdown.contains("sheet2-z99"), "{markdown}");
+        assert!(!markdown.contains("[Far]"), "{markdown}");
+    }
+
+    #[test]
+    fn anchors_on_linked_cells_sit_beside_the_link() {
+        let wb = Wb {
+            sheets: vec![
+                (
+                    "Sheet1",
+                    "",
+                    r#"<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Jump</t></is></c></row></sheetData><hyperlinks><hyperlink ref="A1" location="Sheet2!A1"/></hyperlinks>"#,
+                ),
+                (
+                    "Sheet2",
+                    "",
+                    r#"<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Target</t></is></c></row></sheetData><hyperlinks><hyperlink ref="A1" location="Sheet1!A1"/></hyperlinks>"#,
+                ),
+            ],
+            ..Wb::default()
+        };
+
+        let doc = parse(&wb.build()).unwrap();
+        let markdown = crate::render::markdown::document_to_markdown(&doc);
+
+        assert!(markdown.contains("<a id=\"sheet2-a1\"></a>[Target](#sheet1-a1)"), "{markdown}");
+        assert!(markdown.contains("<a id=\"sheet1-a1\"></a>[Jump](#sheet2-a1)"), "{markdown}");
     }
 
     #[test]
