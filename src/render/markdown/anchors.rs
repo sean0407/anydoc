@@ -263,6 +263,8 @@ mod tests {
         assert_eq!(gfm_slug("❤️ Love"), "️-love");
         assert_eq!(gfm_slug("2️⃣ Second"), "2️⃣-second");
         assert_eq!(gfm_slug("x² formula ½"), "x-formula-");
+        // Letter numbers (Nl) are kept, as github-slugger 2.0.0 keeps them.
+        assert_eq!(gfm_slug("Chapter Ⅳ"), "chapter-ⅳ");
     }
 
     #[test]
